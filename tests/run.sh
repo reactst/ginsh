@@ -23,10 +23,10 @@ result() { # name, status
   fi
 }
 
-check() { # name, input (printf format), expected output
-  actual=$(printf "$2" | "$shell" 2>&1)
+check() { # name, input (printf format), expected output, [exit status], [HOME]
+  actual=$(printf "$2" | HOME=${5:-$HOME} "$shell" 2>&1)
   status=$?
-  [ "$actual" = "$3" ] && [ "$status" -eq 0 ]
+  [ "$actual" = "$3" ] && [ "$status" -eq "${4:-0}" ]
   passed=$?
   result "$1" "$passed"
   [ "$passed" -eq 0 ] ||
@@ -78,7 +78,10 @@ gone "rm removed the first file" one
 gone "rm removed the second file" two
 check "rm without arguments" 'rm\n' 'ginsh: usage: rm [-r] path...'
 check "rm -r without a path" 'rm -r\n' 'ginsh: usage: rm [-r] path...'
-check "rm unknown option" 'rm -f x\n' 'ginsh: rm: unknown option -f'
+check "rm unknown option" 'rm -f x\n' 'ginsh: rm: unexpected option -f'
+touch one
+check "rm checks options first" 'rm one -r\n' 'ginsh: rm: unexpected option -r'
+exists "nothing was removed before the bad option" one
 check "rm a missing file" 'rm nope\n' 'ginsh: nope: No such file or directory'
 
 mkdir -p tree/a/b keep
@@ -99,6 +102,28 @@ check "rm -r refuses . and .." 'cd outer/inner\nrm -r . ..\n' "ginsh: rm: refusi
 ginsh: rm: refusing to remove .."
 exists "current directory was kept" outer/inner/file
 exists "parent directory was kept" outer/file
+check "rm -r refuses a parent by name" 'cd outer/inner\nrm -r ../../outer\n' \
+  'ginsh: rm: refusing to remove ../../outer'
+exists "named parent was kept" outer/file
+
+mkdir -p homes/me
+touch homes/me/file
+check "rm -r refuses home and above" "rm -r homes/me homes\n" "ginsh: rm: refusing to remove homes/me
+ginsh: rm: refusing to remove homes" 0 "$tmp/homes/me"
+exists "home was kept" homes/me/file
+
+# Unsupported syntax: the line is rejected, and so is the rest of the input
+mkdir old photos
+for line in 'rm -r old && ls photos' 'rm -r old ; ls photos' 'rm -r old # photos' \
+  'rm -r old | cat photos' 'rm -r old > photos' 'rm -r "old" photos' \
+  "rm -r 'old' photos" 'rm -r old\\ photos' 'rm -r `old` photos' 'rm -r (old) photos'; do
+  printf '%s\nrm -r photos\n' "$line" | "$shell" 2>/dev/null
+  [ $? -eq 2 ] && [ -d old ] && [ -d photos ]
+  result "rejects: $line" $?
+done
+check "names the unsupported character" 'echo a;b\n' \
+  'ginsh: ; is not supported, nothing was run' 2
+check "# inside a word is fine" 'echo a#b\n' 'a#b'
 
 echo
 if [ "$failures" -ne 0 ]; then

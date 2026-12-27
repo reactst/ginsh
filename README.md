@@ -57,24 +57,35 @@ Anything else is looked up on your `PATH`. Ctrl-C stops the running program and
 leaves the shell open.
 
 > [!WARNING]
-> `rm` really deletes things, and it doesn't ask first. It refuses `/`, `.` and
-> `..`, and it removes symlinks without following them.
+> `rm` really deletes things. In a terminal it asks before deleting a directory,
+> but not before deleting a file, and it never asks when commands are piped in.
+
+`rm` refuses `/`, your home directory, the current directory, and any directory
+that contains one of those. It removes symlinks without following them.
 
 ## What it doesn't do
 
-Words are split on whitespace and nothing else, so there are no:
+Words are split on whitespace and nothing else. A line using any of the
+following is rejected without running, because treating it as plain words could
+do something you didn't mean. Piped input stops there, with exit status 2.
 
-- quotes or escapes (`echo "a b"` prints the quote marks)
-- pipes, redirection, `&&` or `;`
-- wildcards or variables (`*` and `$HOME` are passed along as they are)
-- background jobs, history or line editing
+- quotes, backslashes and backticks
+- pipes, redirection, `&&`, `;`, `&` and parentheses
+- `#` comments
+
+Wildcards and variables aren't expanded either: `*` and `$HOME` are passed along
+as they are. There are no background jobs, history or line editing.
+
+ginsh isn't a sandbox. It can run any program you can, so don't use it to limit
+what someone is able to do.
 
 ## How it works
 
 Everything is in [`shell.c`](shell.c):
 
 1. `ginsh_loop` prints the prompt and reads a line.
-2. `ginsh_split_line` cuts the line into words.
+2. `ginsh_unsupported` rejects lines with syntax ginsh doesn't have, and
+   `ginsh_split_line` cuts the rest into words.
 3. `ginsh_execute` checks the `builtins` table, and runs the match if there is one.
 4. Otherwise `ginsh_launch` forks, the child calls `execvp`, and the parent
    waits for it to finish.
