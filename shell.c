@@ -1,246 +1,273 @@
-#include <sys/wait.h>
-#include <sys/types.h>
-#include <unistd.h>
-#include <stdlib.h>
+/*
+ * ginsh - a small Unix shell.
+ *
+ * The loop is: print a prompt, read a line, split it on whitespace, then run
+ * either a builtin or an external program.
+ */
+#define _XOPEN_SOURCE 700
+
+#include <errno.h>
+#include <ftw.h>
+#include <limits.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
-int ginsh_cd(char **args);
-int ginsh_help(char **args);
-int ginsh_exit(char **args);
-int ginsh_rm(char **args);
-int ginsh_echo(char **args);
+#define GINSH_TOK_BUFSIZE 64
+#define GINSH_TOK_DELIM " \t\r\n\a"
+#define GINSH_MAX_OPEN_DIRS 16
 
-char *builtin_str[] = {
-  "cd",
-  "help",
-  "exit",
-  "echo",
-  "rm"
+/* Builtins return 1 to keep the shell running and 0 to leave it. */
+static int ginsh_cd(char **args);
+static int ginsh_help(char **args);
+static int ginsh_exit(char **args);
+static int ginsh_echo(char **args);
+static int ginsh_rm(char **args);
+
+/* Name and function live side by side so the two can't get out of step. */
+static const struct {
+  const char *name;
+  int (*func)(char **args);
+} builtins[] = {
+  {"cd", ginsh_cd},
+  {"help", ginsh_help},
+  {"exit", ginsh_exit},
+  {"echo", ginsh_echo},
+  {"rm", ginsh_rm},
 };
 
-int (*builtin_func[]) (char **) = {
-  &ginsh_cd,
-  &ginsh_help,
-  &ginsh_exit
-};
+#define GINSH_NUM_BUILTINS (sizeof(builtins) / sizeof(builtins[0]))
 
-int ginsh_num_builtins() {
-  return sizeof(builtin_str) / sizeof(char *);
+/* Print "ginsh: <what>: <reason for errno>". */
+static void ginsh_perror(const char *what)
+{
+  fprintf(stderr, "ginsh: %s: %s\n", what, strerror(errno));
 }
 
-int ginsh_cd(char **args)
+static int ginsh_cd(char **args)
 {
   if (args[1] == NULL) {
-    fprintf(stderr, "lsh: expected argument to \"cd\"\n");
-  } else {
-    if (chdir(args[1]) != 0) {
-      perror("lsh");
-    }
+    fprintf(stderr, "ginsh: expected argument to \"cd\"\n");
+  } else if (chdir(args[1]) != 0) {
+    ginsh_perror(args[1]);
   }
   return 1;
 }
 
-int ginsh_help(char **args)
+static int ginsh_help(char **args)
 {
-  int i;
-  printf("Gincsh\n");
+  (void)args;
+
+  printf("ginsh\n");
   printf("Type program names and arguments, and hit enter.\n");
   printf("The following are built in:\n");
-
-  for (i = 0; i < ginsh_num_builtins(); i++) {
-    printf("  %s\n", builtin_str[i]);
+  for (size_t i = 0; i < GINSH_NUM_BUILTINS; i++) {
+    printf("  %s\n", builtins[i].name);
   }
-
   printf("Use the man command for information on other programs.\n");
   return 1;
 }
 
-int ginsh_exit(char **args)
+static int ginsh_exit(char **args)
 {
+  (void)args;
   return 0;
 }
 
-int ginsh_launch(char **args)
+static int ginsh_echo(char **args)
 {
-  pid_t pid;
-  int status;
-
-  pid = fork();
-  if (pid == 0) {
-    // Child process
-    if (execvp(args[0], args) == -1) {
-      perror("lsh");
-    }
-    exit(EXIT_FAILURE);
-  } else if (pid < 0) {
-    // Error forking
-    perror("lsh");
-  } else {
-    // Parent process
-    do {
-      waitpid(pid, &status, WUNTRACED);
-    } while (!WIFEXITED(status) && !WIFSIGNALED(status));
-  }
-
-  return 1;
-}
-
-int ginsh_execute(char **args)
-{
-  int i;
-
-  if (args[0] == NULL) {
-    // An empty command was entered.
-    return 1;
-  }
-
-  for (i = 0; i < ginsh_num_builtins(); i++) {
-    if (strcmp(args[0], builtin_str[i]) == 0) {
-      return (*builtin_func[i])(args);
-    }
-  }
-
-  return ginsh_launch(args);
-}
-
-int ginsh_rm(char **args)
-{
-  struct dirent *d;
-  DIR *dir;
-  char buf[256];
-  dir = opendir(args[0]);
-  while(d = readdir(dir))
-  {               
-    printf(buf, "%s/%s", "mydir", d->d_name);
-    remove(buf);
-  }
-  return 1;
-}
-int ginsh_echo(char **args)
-{
-  while (*++args) {
-    printf("%s", *args);
-    if (args[1])
-      printf(" ");
+  for (int i = 1; args[i] != NULL; i++) {
+    printf("%s%s", i > 1 ? " " : "", args[i]);
   }
   printf("\n");
   return 1;
 }
-char *ginsh_read_line(void)
+
+/* nftw callback: report a failure, but carry on with the rest of the tree. */
+static int remove_entry(const char *path, const struct stat *st, int type,
+                        struct FTW *ftw)
 {
-#ifdef ginsh_USE_STD_GETLINE
+  (void)st;
+  (void)type;
+  (void)ftw;
+
+  if (remove(path) != 0) {
+    ginsh_perror(path);
+  }
+  return 0;
+}
+
+static void remove_path(char *path, int recursive)
+{
+  /* Drop trailing slashes, so "rm -r link/" removes the link, not its target. */
+  size_t len = strlen(path);
+  while (len > 1 && path[len - 1] == '/') {
+    path[--len] = '\0';
+  }
+
+  /* The base name is empty only for the root directory. */
+  const char *slash = strrchr(path, '/');
+  const char *base = slash ? slash + 1 : path;
+  if (*base == '\0' || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
+    fprintf(stderr, "ginsh: rm: refusing to remove %s\n", path);
+    return;
+  }
+
+  struct stat st;
+  if (lstat(path, &st) != 0) {
+    ginsh_perror(path);
+  } else if (!S_ISDIR(st.st_mode)) {
+    if (unlink(path) != 0) {
+      ginsh_perror(path);
+    }
+  } else if (!recursive) {
+    fprintf(stderr, "ginsh: rm: %s is a directory (use rm -r)\n", path);
+  } else if (nftw(path, remove_entry, GINSH_MAX_OPEN_DIRS,
+                  FTW_DEPTH | FTW_PHYS) != 0) {
+    ginsh_perror(path);
+  }
+}
+
+/* rm [-r] path... */
+static int ginsh_rm(char **args)
+{
+  int recursive = args[1] != NULL && strcmp(args[1], "-r") == 0;
+  char **paths = args + 1 + recursive;
+
+  if (*paths == NULL) {
+    fprintf(stderr, "ginsh: usage: rm [-r] path...\n");
+    return 1;
+  }
+  if (!recursive && paths[0][0] == '-') {
+    fprintf(stderr, "ginsh: rm: unknown option %s\n", paths[0]);
+    return 1;
+  }
+  for (; *paths != NULL; paths++) {
+    remove_path(*paths, recursive);
+  }
+  return 1;
+}
+
+/* Run an external program and wait for it to finish. */
+static int ginsh_launch(char **args)
+{
+  /* Otherwise the child inherits, and may repeat, our unwritten output. */
+  fflush(stdout);
+
+  pid_t pid = fork();
+  if (pid < 0) {
+    ginsh_perror("fork");
+  } else if (pid == 0) {
+    signal(SIGINT, SIG_DFL);
+    execvp(args[0], args);
+    ginsh_perror(args[0]);
+    /* _exit, not exit: the parent's stdio buffers are not ours to clean up. */
+    _exit(127);
+  } else {
+    while (waitpid(pid, NULL, 0) == -1) {
+      if (errno != EINTR) {
+        ginsh_perror("waitpid");
+        break;
+      }
+    }
+  }
+  return 1;
+}
+
+static int ginsh_execute(char **args)
+{
+  if (args[0] == NULL) {
+    return 1; /* An empty command was entered. */
+  }
+
+  for (size_t i = 0; i < GINSH_NUM_BUILTINS; i++) {
+    if (strcmp(args[0], builtins[i].name) == 0) {
+      return builtins[i].func(args);
+    }
+  }
+  return ginsh_launch(args);
+}
+
+/* Split line in place. The caller frees the array; tokens point into line. */
+static char **ginsh_split_line(char *line)
+{
+  size_t capacity = 0, count = 0;
+  char **tokens = NULL;
+  char *token = strtok(line, GINSH_TOK_DELIM);
+
+  for (;;) {
+    if (count >= capacity) {
+      capacity += GINSH_TOK_BUFSIZE;
+      char **grown = realloc(tokens, capacity * sizeof(*tokens));
+      if (grown == NULL) {
+        fprintf(stderr, "ginsh: allocation error\n");
+        exit(EXIT_FAILURE);
+      }
+      tokens = grown;
+    }
+    tokens[count++] = token;
+    if (token == NULL) {
+      return tokens;
+    }
+    token = strtok(NULL, GINSH_TOK_DELIM);
+  }
+}
+
+static void ginsh_prompt(void)
+{
+  char cwd[PATH_MAX];
+
+  printf("%s>", getcwd(cwd, sizeof(cwd)) != NULL ? cwd : "?");
+  fflush(stdout);
+}
+
+static int ginsh_loop(int interactive)
+{
   char *line = NULL;
-  ssize_t bufsize = 0; // have getline allocate a buffer for us
-  if (getline(&line, &bufsize, stdin) == -1) {
-    if (feof(stdin)) {
-      exit(EXIT_SUCCESS);  // We received an EOF
-    } else  {
-      perror("lsh: getline\n");
-      exit(EXIT_FAILURE);
+  size_t bufsize = 0;
+  int running = 1;
+  int result = EXIT_SUCCESS;
+
+  while (running) {
+    if (interactive) {
+      ginsh_prompt();
     }
-  }
-  return line;
-#else
-#define ginsh_RL_BUFSIZE 1024
-  int bufsize = ginsh_RL_BUFSIZE;
-  int position = 0;
-  char *buffer = malloc(sizeof(char) * bufsize);
-  int c;
-
-  if (!buffer) {
-    fprintf(stderr, "lsh: allocation error\n");
-    exit(EXIT_FAILURE);
-  }
-
-  while (1) {
-    // Read a character
-    c = getchar();
-
-    if (c == EOF) {
-      exit(EXIT_SUCCESS);
-    } else if (c == '\n') {
-      buffer[position] = '\0';
-      return buffer;
-    } else {
-      buffer[position] = c;
-    }
-    position++;
-
-    // If we have exceeded the buffer, reallocate.
-    if (position >= bufsize) {
-      bufsize += ginsh_RL_BUFSIZE;
-      buffer = realloc(buffer, bufsize);
-      if (!buffer) {
-        fprintf(stderr, "lsh: allocation error\n");
-        exit(EXIT_FAILURE);
+    if (getline(&line, &bufsize, stdin) == -1) {
+      if (!feof(stdin)) {
+        ginsh_perror("getline");
+        result = EXIT_FAILURE;
+      } else if (interactive) {
+        printf("\n"); /* Ctrl-D: leave the terminal on a fresh line. */
       }
+      break;
     }
-  }
-#endif
-}
-
-#define ginsh_TOK_BUFSIZE 64
-#define ginsh_TOK_DELIM " \t\r\n\a"
-
-char **ginsh_split_line(char *line)
-{
-  int bufsize = ginsh_TOK_BUFSIZE, position = 0;
-  char **tokens = malloc(bufsize * sizeof(char*));
-  char *token, **tokens_backup;
-
-  if (!tokens) {
-    fprintf(stderr, "lsh: allocation error\n");
-    exit(EXIT_FAILURE);
-  }
-
-  token = strtok(line, ginsh_TOK_DELIM);
-  while (token != NULL) {
-    tokens[position] = token;
-    position++;
-
-    if (position >= bufsize) {
-      bufsize += ginsh_TOK_BUFSIZE;
-      tokens_backup = tokens;
-      tokens = realloc(tokens, bufsize * sizeof(char*));
-      if (!tokens) {
-		free(tokens_backup);
-        fprintf(stderr, "lsh: allocation error\n");
-        exit(EXIT_FAILURE);
-      }
-    }
-
-    token = strtok(NULL, ginsh_TOK_DELIM);
-  }
-  tokens[position] = NULL;
-  return tokens;
-}
-
-void ginsh_loop(void)
-{
-  char *line;
-  char **args;
-  int status;
-
-  do {
-    char cwd[256];
-    printf("%s>",getcwd(cwd,sizeof(cwd)));
-    line = ginsh_read_line();
-    args = ginsh_split_line(line);
-    status = ginsh_execute(args);
-
-    free(line);
+    char **args = ginsh_split_line(line);
+    running = ginsh_execute(args);
     free(args);
-  } while (status);
+  }
+
+  free(line);
+  return result;
 }
-int main(int argc, char **argv)
+
+int main(void)
 {
-  printf("\n\nSHELL BY ROKO DUGUM\n\n");
-  ginsh_loop();
+  /* Banner and prompts are for people; keep them out of piped output. */
+  int interactive = isatty(STDIN_FILENO);
 
-  // Perform any shutdown/cleanup.
-
-  return EXIT_SUCCESS;
+  if (interactive) {
+    /* Ctrl-C should stop the running program, not the shell. */
+    signal(SIGINT, SIG_IGN);
+    printf("\n\nSHELL BY ROKO DUGUM\n\n");
+  }
+  return ginsh_loop(interactive);
 }
